@@ -1,11 +1,25 @@
 import { describe, it, expect, vi } from "vitest";
-import { runStudySchema } from "../src/tools/run-study.js";
+import { runStudySchema, handleRunStudy, SKU_POOL_FIELD } from "../src/tools/run-study.js";
 import { getResultsSchema } from "../src/tools/get-results.js";
 import { askInsightsSchema } from "../src/tools/ask-insights.js";
 import { listPoolsSchema } from "../src/tools/list-pools.js";
-import { createPoolSchema } from "../src/tools/create-pool.js";
+import { createPoolSchema, handleCreatePool, handlePoolStatus } from "../src/tools/create-pool.js";
 import { depthInterviewSchema } from "../src/tools/depth-interview.js";
 import { estimateCostSchema, handleEstimateCost } from "../src/tools/estimate-cost.js";
+import type { SimulatteClient } from "../src/client.js";
+
+/** A stand-in client whose post/get resolve to the queued responses in order. */
+function fakeClient(...responses: unknown[]) {
+  const queue = [...responses];
+  const next = async () => {
+    const r = queue.shift();
+    if (r instanceof Error) throw r;
+    return r;
+  };
+  const post = vi.fn(next);
+  const get = vi.fn(next);
+  return { client: { post, get } as unknown as SimulatteClient, post, get };
+}
 
 // ── simulatte_run_study ─────────────────────────────────────────────────────
 
@@ -50,11 +64,11 @@ describe("runStudySchema", () => {
     expect(result.success).toBe(false);
   });
 
-  it("accepts all 26 SKUs", () => {
+  it("accepts all 25 SKUs", () => {
     const skus = [
       "concept-viability", "claim-credibility", "brand-identity-test",
       "message-resonance", "price-sensitivity", "feature-priority",
-      "ad-copy", "b2b-committee", "conjoint", "iris-pulse",
+      "b2b-committee", "conjoint", "iris-pulse",
       // "polarization-stress-test" folded into PreFlight v2 — task #210 PST-FOLD-001 (2026-06-11)
       "card-sort", "open-end", "ab-backlog",
       "name-test", "founder-positioning", "ad-concept-resonance",
@@ -123,35 +137,133 @@ describe("createPoolSchema", () => {
   it("accepts valid pool spec", () => {
     const result = createPoolSchema.safeParse({
       name: "US Millennial Parents",
-      market: "United States",
-      size: 200,
+      market: "US",
+      persona_count: 200,
       pool_spec: { age_range: [28, 42], has_children: true },
     });
     expect(result.success).toBe(true);
   });
 
-  it("rejects size below 10", () => {
-    const result = createPoolSchema.safeParse({
-      name: "Tiny Pool",
-      market: "US",
-      size: 5,
-      pool_spec: {},
-    });
+  it("rejects persona_count below 10", () => {
+    const result = createPoolSchema.safeParse({ name: "Tiny", market: "US", persona_count: 5 });
     expect(result.success).toBe(false);
   });
 
-  it("rejects size above 10000", () => {
-    const result = createPoolSchema.safeParse({
-      name: "Huge Pool",
-      market: "US",
-      size: 10001,
-      pool_spec: {},
-    });
+  it("rejects persona_count above 10000", () => {
+    const result = createPoolSchema.safeParse({ name: "Huge", market: "US", persona_count: 10001 });
     expect(result.success).toBe(false);
   });
 
   it("rejects missing required fields", () => {
     expect(createPoolSchema.safeParse({ name: "Test" }).success).toBe(false);
+  });
+});
+
+// Worker: POST /pools (CreatePoolRequest main.py:3377) → {"pool": {...}};
+// POST /v1/pools/{id}/generate-personas (GeneratePersonasRequest main.py:4160)
+describe("handleCreatePool", () => {
+  const input = {
+    name: "US Parents",
+    market: "US",
+    persona_count: 120,
+    category: "baby-care",
+    icp_raw_text: "Parents of toddlers",
+    domain: "cpg",
+    business_problem: "Will they switch diaper brands?",
+  };
+
+  it("sends persona_count (not size) to POST /pools, then starts generation", async () => {
+    const { client, post } = fakeClient(
+      { pool: { id: "pool_1", name: "US Parents", market: "US", persona_count: 120 } },
+      { job_id: "pool_1", status: "queued" }
+    );
+    const res = await handleCreatePool(client, input);
+
+    expect(post).toHaveBeenNthCalledWith(1, "/pools", {
+      name: "US Parents",
+      market: "US",
+      persona_count: 120,
+      category: "baby-care",
+      icp_raw_text: "Parents of toddlers",
+    });
+    expect(post).toHaveBeenNthCalledWith(2, "/v1/pools/pool_1/generate-personas", {
+      n_personas: 120,
+      market: "US",
+      domain: "cpg",
+      business_problem: "Will they switch diaper brands?",
+    });
+    expect(res.pool_id).toBe("pool_1");
+    expect(res.generation?.status).toBe("queued");
+  });
+
+  it("skips generation when generate is false", async () => {
+    const { client, post } = fakeClient({ pool: { id: "pool_2" } });
+    const res = await handleCreatePool(client, { ...input, generate: false });
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(res).toMatchObject({ pool_id: "pool_2", generation: null });
+  });
+
+  it("still returns the pool_id when generation is refused", async () => {
+    const { client } = fakeClient(
+      { pool: { id: "pool_3" } },
+      new Error("Simulatte API error 403 on POST /v1/pools/pool_3/generate-personas: not enabled")
+    );
+    const res = await handleCreatePool(client, input);
+    expect(res.pool_id).toBe("pool_3");
+    expect(res.generation).toBeNull();
+    expect(res.generation_error).toMatch(/403/);
+  });
+});
+
+describe("handlePoolStatus", () => {
+  it("polls GET /v1/pools/{id}/generation-status", async () => {
+    const { client, get } = fakeClient({ status: "running" });
+    const res = await handlePoolStatus(client, { pool_id: "pool_1" });
+    expect(get).toHaveBeenCalledWith("/v1/pools/pool_1/generation-status");
+    expect(res.status).toBe("running");
+  });
+});
+
+// Field names verified against each SKU's request model in forge-worker main.py
+describe("handleRunStudy pool field", () => {
+  const cases: Array<[string, string]> = [
+    ["concept-viability", "population_id"],
+    ["message-resonance", "persona_pool"],
+    ["claim-credibility", "persona_pool"],
+    ["feature-priority", "persona_pool"],
+    ["price-sensitivity", "persona_pool"],
+    ["name-test", "persona_pool"],
+    ["ab-backlog", "persona_pool"],
+    ["ad-concept-resonance", "persona_pool"],
+    ["depth-interview", "persona_pool_id"],
+    ["brand-tracker", "target_persona_pool_id"],
+  ];
+
+  for (const [sku, field] of cases) {
+    it(`${sku} sends the pool as ${field}`, async () => {
+      const { client, post } = fakeClient({ study_id: "s1" });
+      await handleRunStudy(client, {
+        sku: sku as never,
+        inputs: { concept: "x" },
+        persona_pool_id: "pool_9",
+        sample_size: 120,
+      });
+      const [path, body] = post.mock.calls[0] as [string, Record<string, unknown>];
+      expect(path).toBe(`/v1/forge/${sku}`);
+      expect(body).toEqual({ concept: "x", [field]: "pool_9", sample_size: 120 });
+    });
+  }
+
+  it("never sends persona_pool_id to a SKU that reads another field", async () => {
+    const { client, post } = fakeClient({ study_id: "s1" });
+    await handleRunStudy(client, { sku: "message-resonance", inputs: {}, persona_pool_id: "p" });
+    expect(post.mock.calls[0][1]).not.toHaveProperty("persona_pool_id");
+  });
+
+  it("maps every SKU in the schema", () => {
+    for (const sku of runStudySchema.shape.sku.options) {
+      expect(sku in SKU_POOL_FIELD, `${sku} missing from SKU_POOL_FIELD`).toBe(true);
+    }
   });
 });
 
@@ -193,6 +305,8 @@ describe("depthInterviewSchema", () => {
 
 // ── simulatte_estimate_cost ─────────────────────────────────────────────────
 
+// Mirrors forge-worker pricing.py: SKU_BUCKET_CREDITS (:231), SKU_BUCKET_MAP
+// (:268) and scale_credits (:699) = bucket base + max(0, n - 100).
 describe("estimateCostSchema + handleEstimateCost", () => {
   it("accepts valid sku and sample_size", () => {
     expect(estimateCostSchema.safeParse({ sku: "concept-viability", sample_size: 50 }).success).toBe(true);
@@ -202,32 +316,42 @@ describe("estimateCostSchema + handleEstimateCost", () => {
     expect(estimateCostSchema.safeParse({ sku: "invalid-sku" }).success).toBe(false);
   });
 
-  it("calculates correct credits for concept-viability (3 credits × 50 = 150)", () => {
-    const result = handleEstimateCost({ sku: "concept-viability", sample_size: 50 });
-    expect(result.credits).toBe(150);
-    expect(result.usd_estimate).toBeCloseTo(1.80, 2);
+  it("rejects custom-study, which has no pricing bucket", () => {
+    expect(estimateCostSchema.safeParse({ sku: "custom-study" }).success).toBe(false);
   });
 
-  it("calculates correct credits for b2b-committee (5 credits × 20 = 100)", () => {
-    const result = handleEstimateCost({ sku: "b2b-committee", sample_size: 20 });
-    expect(result.credits).toBe(100);
-    expect(result.usd_estimate).toBeCloseTo(1.20, 2);
+  const buckets: Array<[string, number]> = [
+    ["name-test", 2000],
+    ["concept-viability", 3500],
+    ["message-resonance", 3500],
+    ["feature-priority", 3500],
+    ["claim-credibility", 3500],
+    ["ad-concept-resonance", 5000],
+    ["ab-backlog", 5000],
+    ["price-sensitivity", 8000],
+  ];
+
+  for (const [sku, base] of buckets) {
+    it(`${sku}: ${base} at n<=100, +1 per persona above 100`, () => {
+      expect(handleEstimateCost({ sku: sku as never, sample_size: 80 }).credits).toBe(base);
+      expect(handleEstimateCost({ sku: sku as never, sample_size: 100 }).credits).toBe(base);
+      expect(handleEstimateCost({ sku: sku as never, sample_size: 250 }).credits).toBe(base + 150);
+    });
+  }
+
+  it("prices USD at 0.012 per credit", () => {
+    expect(handleEstimateCost({ sku: "concept-viability", sample_size: 150 }).usd_estimate).toBeCloseTo(42.6, 2);
   });
 
-  it("uses default sample_size of 50 when not provided", () => {
-    const result = handleEstimateCost({ sku: "claim-credibility" });
-    expect(result.credits).toBe(100); // 2 credits × 50
+  it("defaults sample_size to the worker endpoint's own default", () => {
+    expect(handleEstimateCost({ sku: "claim-credibility" }).credits).toBe(3500); // n=100
+    expect(handleEstimateCost({ sku: "feature-priority" }).credits).toBe(3600);  // n=200
+    expect(handleEstimateCost({ sku: "ab-backlog" }).credits).toBe(5100);        // n=200
+    expect(handleEstimateCost({ sku: "name-test" }).credits).toBe(2050);         // n=150
   });
 
-  it("handles depth-interview credits with max_turns scaling", () => {
-    const result = handleEstimateCost({ sku: "depth-interview", max_turns: 12 });
-    // base 8 credits × (12/12) = 8
-    expect(result.credits).toBe(8);
-    expect(result.usd_estimate).toBeCloseTo(0.10, 2);
-  });
-
-  it("depth-interview with 24 turns doubles cost", () => {
-    const result = handleEstimateCost({ sku: "depth-interview", max_turns: 24 });
-    expect(result.credits).toBe(16); // 8 × (24/12)
+  it("scales depth-interview by turns from the pulse base", () => {
+    expect(handleEstimateCost({ sku: "depth-interview", max_turns: 12 }).credits).toBe(2000);
+    expect(handleEstimateCost({ sku: "depth-interview", max_turns: 24 }).credits).toBe(4000);
   });
 });

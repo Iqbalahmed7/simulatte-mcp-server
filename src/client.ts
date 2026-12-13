@@ -50,7 +50,7 @@ interface MeResponse {
 }
 
 export class SimulatteClient {
-  private workspaceIdPromise: Promise<string | null> | null = null;
+  private workspaceIdPromise: Promise<string> | null = null;
 
   constructor(
     private apiKey: string = API_KEY!,
@@ -77,11 +77,12 @@ export class SimulatteClient {
 
   /**
    * Resolve the workspace_id for this API key via /v1/me. Cached after
-   * first resolution. Returns null only for the legacy shared-key path
-   * (where no per-key workspace exists — caller must set
-   * SIMULATTE_WORKSPACE_ID env var).
+   * first successful resolution. Every call must carry X-Workspace-Id
+   * (several worker endpoints 400 without it), so a key that resolves to
+   * no workspace is an error, not a reason to send the call without it.
+   * Legacy shared keys must set SIMULATTE_WORKSPACE_ID instead.
    */
-  private async resolveWorkspaceId(): Promise<string | null> {
+  private async resolveWorkspaceId(): Promise<string> {
     if (this.workspaceIdPromise) return this.workspaceIdPromise;
 
     // Allow override via env var (for legacy shared keys + testing)
@@ -118,17 +119,27 @@ export class SimulatteClient {
         throw new Error(`/v1/me lookup failed: ${res.status} ${text}`);
       }
       const me = (await res.json()) as MeResponse;
+      if (!me.workspace_id) {
+        throw new Error(
+          "Simulatte API key is not tied to a workspace — set " +
+            "SIMULATTE_WORKSPACE_ID alongside SIMULATTE_API_KEY, or use a " +
+            "sim_live_* key from https://app.simulatte.io/settings/api-keys"
+        );
+      }
       return me.workspace_id;
     })();
+    // Don't cache a failure: a transient /v1/me error would otherwise break
+    // every later call for the life of the process.
+    this.workspaceIdPromise.catch(() => {
+      this.workspaceIdPromise = null;
+    });
 
     return this.workspaceIdPromise;
   }
 
   async post<T>(path: string, body: unknown): Promise<T> {
     const ws = await this.resolveWorkspaceId();
-    const headers = this.buildHeaders(
-      ws ? { "X-Workspace-Id": ws } : {}
-    );
+    const headers = this.buildHeaders({ "X-Workspace-Id": ws });
     const res = await fetch(`${this.baseUrl}${path}`, {
       method: "POST",
       headers,
@@ -143,9 +154,7 @@ export class SimulatteClient {
 
   async get<T>(path: string): Promise<T> {
     const ws = await this.resolveWorkspaceId();
-    const headers = this.buildHeaders(
-      ws ? { "X-Workspace-Id": ws } : {}
-    );
+    const headers = this.buildHeaders({ "X-Workspace-Id": ws });
     const res = await fetch(`${this.baseUrl}${path}`, {
       method: "GET",
       headers,

@@ -51,18 +51,39 @@ export interface InsightsResponse {
   }>;
 }
 
+// Row shape of forge_persona_pools as the worker returns it (POST /pools
+// returns {"pool": row}, GET /pools returns {"pools": [summary rows]}).
 export interface Pool {
-  pool_id: string;
+  id: string;
   name: string;
   market: string;
-  size: number;
+  category?: string;
+  persona_count: number;
   created_at: string;
+  [key: string]: unknown;
+}
+
+// POST /v1/pools/{id}/generate-personas (worker main.py:5288)
+export interface GeneratePersonasResponse {
+  job_id: string;
+  status: string;
+  message?: string;
+  estimated_portrait_cost_usd?: number;
+  portrait_note?: string;
+  [key: string]: unknown;
+}
+
+// GET /v1/pools/{id}/generation-status (worker main.py:5403)
+export interface PoolGenerationStatus {
+  status: string;
   [key: string]: unknown;
 }
 
 export interface CreatePoolResponse {
   pool_id: string;
-  status: string;
+  pool: Pool;
+  generation: GeneratePersonasResponse | null;
+  generation_error?: string;
 }
 
 export interface DepthInterviewResponse {
