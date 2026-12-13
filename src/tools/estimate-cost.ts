@@ -23,7 +23,7 @@ export const estimateCostSchema = z.object({
     "founder-positioning",
     "ad-concept-resonance",
     "depth-interview",
-    "custom-study",
+    // "custom-study" removed 2026-07-05 — no pricing bucket (pricing.py SKU_BUCKET_MAP)
     "iat",
     "counterfactual-positioning",
     "personalization-sensitivity",
@@ -38,7 +38,7 @@ export const estimateCostSchema = z.object({
     .min(1)
     .max(500)
     .optional()
-    .describe("Number of personas (default: 50)"),
+    .describe("Number of personas (default: the SKU endpoint's own default, usually 100)"),
   max_turns: z
     .number()
     .int()
@@ -57,8 +57,19 @@ export const estimateCostTool = {
   inputSchema: estimateCostSchema,
 };
 
+// sample_size defaults on the worker request models (simulatte-forge-worker
+// main.py), so an estimate without an explicit n prices what the run will
+// actually use. Unlisted SKUs default to 100.
+const WORKER_DEFAULT_SAMPLE_SIZE: Partial<Record<StudySku, number>> = {
+  "feature-priority": 200, // FeaturePriorityRequest :25369
+  "ab-backlog": 200,       // AbBacklogRequest :35638
+  "name-test": 150,        // NameTestRequest :31704
+};
+
 export function handleEstimateCost(input: EstimateCostInput): CostEstimate {
-  const { sku, sample_size = 50, max_turns = 12 } = input;
+  const { sku, max_turns = 12 } = input;
+  const sample_size =
+    input.sample_size ?? WORKER_DEFAULT_SAMPLE_SIZE[sku as StudySku] ?? 100;
 
   let credits: number;
   if (sku === "depth-interview") {

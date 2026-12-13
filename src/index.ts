@@ -13,7 +13,14 @@ import { runStudyTool, runStudySchema, handleRunStudy } from "./tools/run-study.
 import { getResultsTool, getResultsSchema, handleGetResults } from "./tools/get-results.js";
 import { askInsightsTool, askInsightsSchema, handleAskInsights } from "./tools/ask-insights.js";
 import { listPoolsTool, listPoolsSchema, handleListPools } from "./tools/list-pools.js";
-import { createPoolTool, createPoolSchema, handleCreatePool } from "./tools/create-pool.js";
+import {
+  createPoolTool,
+  createPoolSchema,
+  handleCreatePool,
+  poolStatusTool,
+  poolStatusSchema,
+  handlePoolStatus,
+} from "./tools/create-pool.js";
 import { depthInterviewTool, depthInterviewSchema, handleDepthInterview } from "./tools/depth-interview.js";
 import { estimateCostTool, estimateCostSchema, handleEstimateCost } from "./tools/estimate-cost.js";
 
@@ -50,6 +57,11 @@ const tools = [
     name: createPoolTool.name,
     description: createPoolTool.description,
     inputSchema: zodToJsonSchema(createPoolSchema),
+  },
+  {
+    name: poolStatusTool.name,
+    description: poolStatusTool.description,
+    inputSchema: zodToJsonSchema(poolStatusSchema),
   },
   {
     name: depthInterviewTool.name,
@@ -95,6 +107,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case "simulatte_create_pool": {
         const input = createPoolSchema.parse(args);
         result = await handleCreatePool(client, input);
+        break;
+      }
+      case "simulatte_pool_status": {
+        const input = poolStatusSchema.parse(args);
+        result = await handlePoolStatus(client, input);
         break;
       }
       case "simulatte_depth_interview": {

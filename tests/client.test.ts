@@ -198,6 +198,31 @@ describe("SimulatteClient — error remediation (BUG-MCP-COLD-DP-BROKEN-001)", (
     );
   });
 
+  it("refuses to call an endpoint without X-Workspace-Id when /v1/me has no workspace", async () => {
+    const mockFetch = mockFetchWithMe(null, { pools: [] });
+    vi.stubGlobal("fetch", mockFetch);
+
+    const client = new SimulatteClient("sim_live_test_key", "https://test.api");
+    await expect(client.get("/pools")).rejects.toThrow(/not tied to a workspace/);
+    // Only /v1/me was hit — the real call never went out without the header
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not cache a failed /v1/me lookup", async () => {
+    const mockFetch = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, status: 503, text: async () => "busy" })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ workspace_id: "ws-retry" }) })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ pools: [] }) });
+    vi.stubGlobal("fetch", mockFetch);
+
+    const client = new SimulatteClient("sim_live_test_key", "https://test.api");
+    await expect(client.get("/pools")).rejects.toThrow(/\/v1\/me lookup failed: 503/);
+    await client.get("/pools");
+    const [, options] = mockFetch.mock.calls[2] as [string, RequestInit];
+    expect((options.headers as Record<string, string>)["X-Workspace-Id"]).toBe("ws-retry");
+  });
+
   it("non-ok POST response includes path in error message", async () => {
     const mockFetch = mockFetchWithMe("ws-ok", undefined);
     // Override the second mock to return a 422
